@@ -22,6 +22,14 @@ const PlayerName = 'Google Cast';
  */
 let _currentResolve = null;
 let _currentReject = null;
+function requestSession(castPlayer) {
+    return new Promise(function (resolve, reject) {
+        _currentResolve = resolve;
+        _currentReject = reject;
+        castPlayer.launchApp();
+    });
+}
+
 function sendConnectionResult(isOk) {
     const resolve = _currentResolve;
     const reject = _currentReject;
@@ -323,7 +331,7 @@ class CastPlayer {
         });
     }
 
-    sendMessage(message) {
+    sendMessage(message, onSuccess, onError) {
         const player = this;
 
         let receiverName = null;
@@ -373,14 +381,31 @@ class CastPlayer {
             message.subtitleBurnIn = appSettings.get('subtitleburnin') || '';
         }
 
-        return player.sendMessageInternal(message);
+        return player.sendMessageInternal(message, onSuccess, onError);
     }
 
-    sendMessageInternal(message) {
+    sendMessageInternal(message, onSuccess, onError) {
         message = JSON.stringify(message);
 
-        this.session.sendMessage(messageNamespace, message, this.onPlayCommandSuccess.bind(this), this.errorHandler);
+        this.session.sendMessage(messageNamespace, message, onSuccess || this.onPlayCommandSuccess.bind(this), onError || this.errorHandler);
         return Promise.resolve();
+    }
+
+    /**
+     * Checks that the current session still reaches the receiver.
+     * @returns {Promise} Resolves once a message to the receiver goes through.
+     */
+    checkSession() {
+        if (!this.session) {
+            return Promise.reject(new Error('no session'));
+        }
+
+        return new Promise((resolve, reject) => {
+            this.sendMessage({
+                options: {},
+                command: 'Identify'
+            }, resolve, reject);
+        });
     }
 
     onPlayCommandSuccess() {
@@ -635,17 +660,24 @@ class ChromecastPlayer {
     tryPair() {
         const castPlayer = this._castPlayer;
 
-        if (castPlayer.deviceState !== DEVICE_STATE.ACTIVE && castPlayer.isInitialized) {
-            return new Promise(function (resolve, reject) {
-                _currentResolve = resolve;
-                _currentReject = reject;
-                castPlayer.launchApp();
-            });
-        } else {
-            _currentResolve = null;
-            _currentReject = null;
+        _currentResolve = null;
+        _currentReject = null;
+
+        if (!castPlayer.isInitialized) {
             return Promise.reject(new Error('tryPair failed'));
         }
+
+        if (castPlayer.deviceState === DEVICE_STATE.ACTIVE) {
+            // The session outlives this player being selected, e.g. after disconnecting
+            // without ending the session. Use it again if the receiver still answers,
+            // otherwise drop it and request a new one.
+            return castPlayer.checkSession().catch(function () {
+                castPlayer.sessionUpdateListener(false);
+                return requestSession(castPlayer);
+            });
+        }
+
+        return requestSession(castPlayer);
     }
 
     getTargets() {
